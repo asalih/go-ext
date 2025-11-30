@@ -161,7 +161,7 @@ func (f *extentFile) read(node *disklayout.ExtentNode, off uint64, dst []byte) (
 	// We should be in this recursive step only if the data we want exists under
 	// the current node.
 	if found < 0 {
-		panic("searching for a file block in an extent entry which does not cover it")
+		return 0, io.EOF
 	}
 
 	read := 0
@@ -203,7 +203,7 @@ func (f *extentFile) readFromExtent(ex *disklayout.Extent, off uint64, dst []byt
 	// We should be in this recursive step only if the data we want exists under
 	// the current extent.
 	if curFileBlk < exFirstFileBlk || exLastFileBlk <= curFileBlk {
-		panic("searching for a file block in an extent which does not cover it")
+		return 0, io.EOF
 	}
 
 	curPhyBlk := uint64(curFileBlk-exFirstFileBlk) + ex.PhysicalBlock()
