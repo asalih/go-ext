@@ -108,3 +108,37 @@ func TestReadDirBackslashName(t *testing.T) {
 		}
 	})
 }
+
+func TestReadDirHtree(t *testing.T) {
+	fsys := newTestFS(t)
+
+	// /htree holds 1000 files (f000..f999), enough for the kernel to convert
+	// it to a hash tree directory (EXT4_INDEX_FL), which previously listed as
+	// empty.
+	entries, err := fsys.ReadDir("/htree")
+	if err != nil {
+		t.Fatalf("ReadDir(/htree): %v", err)
+	}
+	if len(entries) != 1000 {
+		t.Fatalf("ReadDir(/htree) returned %d entries, want 1000", len(entries))
+	}
+
+	names := entryNames(entries)
+	for _, want := range []string{"f000", "f500", "f999"} {
+		if !names[want] {
+			t.Errorf("ReadDir(/htree) is missing entry %q", want)
+		}
+	}
+
+	f, err := fsys.Open("/htree/f042")
+	if err != nil {
+		t.Fatalf("Open(/htree/f042): %v", err)
+	}
+	content, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read /htree/f042: %v", err)
+	}
+	if want := "042\n"; string(content) != want {
+		t.Fatalf("/htree/f042 content = %q, want %q", content, want)
+	}
+}
