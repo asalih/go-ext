@@ -5,7 +5,6 @@ import (
 	"io"
 	"io/fs"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"github.com/asalih/go-ext/common"
@@ -100,7 +99,7 @@ func (f *FileSystem) Open(name string) (fs.File, error) {
 		return nil, fs.ErrInvalid
 	}
 
-	dirName, fileName := filepath.Split(name)
+	dirName, fileName := path.Split(name)
 	dirEntries, err := f.readDirEntry(dirName)
 	if err != nil {
 		return nil, err
@@ -175,7 +174,10 @@ func (f *FileSystem) readDirEntry(name string) ([]fs.DirEntry, error) {
 	}
 
 	var currentIno *inode
-	name = strings.ReplaceAll(filepath.Clean(name), "\\", "/")
+	// Ext paths are always slash-separated. Clean with the path package (not
+	// filepath) and never rewrite backslashes: '\' is a legal character in an
+	// ext filename component (e.g. systemd-escaped unit directory names).
+	name = path.Clean(name)
 	dirs := strings.Split(strings.Trim(name, "/"), "/")
 	if len(dirs) == 1 && dirs[0] == "." || dirs[0] == "" {
 		var dirEntries []fs.DirEntry
