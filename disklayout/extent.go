@@ -30,6 +30,11 @@ const (
 
 	// ExtentMagic is the magic number which must be present in the header.
 	ExtentMagic = 0xf30a
+
+	// MaxWrittenExtentLength is the maximum number of blocks in a written extent.
+	// A larger Extent.Length marks an unwritten extent, whose number of blocks is
+	// Length - MaxWrittenExtentLength.
+	MaxWrittenExtentLength = 32768
 )
 
 // ExtentEntryPair couples an in-memory ExtendNode with the ExtentEntry that
@@ -134,7 +139,7 @@ func (ei *ExtentIdx) UnmarshalBytes(src []byte) error {
 // Extent represents the ext4_extent struct in ext4. Only present in leaf
 // nodes. Sorted in ascending order based on FirstFileBlock since Linux does a
 // binary search on this. This points to an array of data blocks containing the
-// file data. It covers `Length` data blocks starting from `StartBlock`.
+// file data. It covers `NumBlocks()` data blocks starting from `StartBlock`.
 //
 // +marshal
 type Extent struct {
@@ -164,4 +169,18 @@ func (e *Extent) FileBlock() uint32 {
 // physical block number of the first data block this extent covers.
 func (e *Extent) PhysicalBlock() uint64 {
 	return (uint64(e.StartBlockHi) << 32) | uint64(e.StartBlockLo)
+}
+
+// IsUnwritten returns true if the blocks of this extent are allocated but were
+// never written. They read as zeros, whatever is on disk.
+func (e *Extent) IsUnwritten() bool {
+	return e.Length > MaxWrittenExtentLength
+}
+
+// NumBlocks returns the number of data blocks this extent covers.
+func (e *Extent) NumBlocks() uint32 {
+	if e.IsUnwritten() {
+		return uint32(e.Length) - MaxWrittenExtentLength
+	}
+	return uint32(e.Length)
 }
