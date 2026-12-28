@@ -3,6 +3,8 @@ package ext
 import (
 	"io/fs"
 
+	"golang.org/x/xerrors"
+
 	"github.com/asalih/go-ext/disklayout"
 	"github.com/asalih/go-ext/linux"
 )
@@ -60,7 +62,12 @@ type inodeArgs struct {
 // inodes based on the absolute inode number on disk.
 func newInode(fsR *FileSystem, inodeNum uint32) (*inode, error) {
 	if inodeNum == 0 {
-		panic("inode number 0 on ext filesystems is not possible")
+		return nil, xerrors.New("invalid inode number: 0")
+	}
+	inodesPerGrp := fsR.sb.InodesPerGroup()
+	bg, err := fsR.blockGroup(getBGNum(inodeNum, inodesPerGrp))
+	if err != nil {
+		return nil, xerrors.Errorf("failed to find inode %d: %w", inodeNum, err)
 	}
 
 	inodeRecordSize := fsR.sb.InodeSize()
@@ -72,9 +79,8 @@ func newInode(fsR *FileSystem, inodeNum uint32) (*inode, error) {
 	}
 
 	// Calculate where the inode is actually placed.
-	inodesPerGrp := fsR.sb.InodesPerGroup()
 	blkSize := fsR.sb.BlockSize()
-	inodeTableOff := fsR.bgs[getBGNum(inodeNum, inodesPerGrp)].InodeTable() * blkSize
+	inodeTableOff := bg.InodeTable() * blkSize
 	inodeOff := inodeTableOff + uint64(uint32(inodeRecordSize)*getBGOff(inodeNum, inodesPerGrp))
 
 	if err := readFromDisk(fsR.dev, int64(inodeOff), diskInode); err != nil {
@@ -91,11 +97,7 @@ func newInode(fsR *FileSystem, inodeNum uint32) (*inode, error) {
 
 	switch diskInode.Mode().FileType() {
 	case linux.ModeSymlink:
-		f, err := newSymlink(args)
-		if err != nil {
-			return nil, err
-		}
-		return &f.inode, nil
+		return &newSymlink(args).inode, nil
 	case linux.ModeRegular:
 		f, err := newRegularFile(args)
 		if err != nil {

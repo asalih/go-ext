@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/asalih/go-ext/common"
 	"github.com/asalih/go-ext/disklayout"
@@ -13,12 +14,19 @@ import (
 	"golang.org/x/xerrors"
 )
 
+const (
+	minBlockSize = 1024
+	maxBlockSize = 64 * 1024
+)
+
 // FileSystem is implemented io/fs interface
 type FileSystem struct {
 	dev io.ReaderAt
 
-	sb  disklayout.SuperBlock
-	bgs []disklayout.BlockGroup
+	sb disklayout.SuperBlock
+
+	// bgs holds the block groups that were read, by their number.
+	bgs sync.Map
 }
 
 func Check(r io.ReaderAt) (disklayout.ExtType, error) {
@@ -45,18 +53,28 @@ func NewFS(r io.ReaderAt) (*FileSystem, error) {
 		return nil, err
 	}
 
-	bgs, err := readBlockGroups(r, sb)
-	if err != nil {
+	if err := checkGeometry(sb); err != nil {
 		return nil, err
 	}
 
 	fs := &FileSystem{
 		dev: r,
 		sb:  sb,
-		bgs: bgs,
 	}
 
 	return fs, nil
+}
+
+// checkGeometry refuses the values of a damaged super block that no inode can
+// be found with.
+func checkGeometry(sb disklayout.SuperBlock) error {
+	if blkSize := sb.BlockSize(); blkSize < minBlockSize || blkSize > maxBlockSize {
+		return xerrors.Errorf("invalid block size %d: %w", blkSize, syserror.EINVAL)
+	}
+	if sb.BlocksPerGroup() == 0 || sb.InodesPerGroup() == 0 {
+		return xerrors.Errorf("block groups without blocks or inodes: %w", syserror.EINVAL)
+	}
+	return nil
 }
 
 func isCompatible(sb disklayout.SuperBlock) error {
@@ -145,10 +163,10 @@ func (f *FileSystem) Stat(name string) (fs.FileInfo, error) {
 func (f *FileSystem) ReadDirInfo(name string) (fs.FileInfo, error) {
 	if name == "/" {
 		inode, err := newInode(f, disklayout.RootDirInode)
-		inode.name = "/"
 		if err != nil {
 			return nil, xerrors.Errorf("failed to parse root inode: %w", err)
 		}
+		inode.name = "/"
 		return &fileInfo{
 			inode: inode,
 		}, nil
@@ -210,7 +228,7 @@ func (f *FileSystem) readDirEntry(name string) ([]fs.DirEntry, error) {
 
 		rootEntries, err = f.listInoEntries(currentIno)
 		if err != nil {
-			return nil, xerrors.Errorf("failed to list directory entries inode(%d): %w", currentIno, err)
+			return nil, xerrors.Errorf("failed to list directory entries inode(%d): %w", currentIno.inodeNum, err)
 		}
 		if i != len(dirs)-1 {
 			continue

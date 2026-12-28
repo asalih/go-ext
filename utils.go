@@ -3,6 +3,8 @@ package ext
 import (
 	"io"
 
+	"golang.org/x/xerrors"
+
 	"github.com/asalih/go-ext/common"
 	"github.com/asalih/go-ext/disklayout"
 	"github.com/asalih/go-ext/syserror"
@@ -52,30 +54,39 @@ func blockGroupsCount(sb disklayout.SuperBlock) uint64 {
 	blocksCount := sb.BlocksCount()
 	blocksPerGroup := uint64(sb.BlocksPerGroup())
 
-	// Round up the result. float64 can compromise precision so do it manually.
-	return (blocksCount + blocksPerGroup - 1) / blocksPerGroup
+	// Round up the result without an overflow. float64 can compromise precision so do it manually.
+	count := blocksCount / blocksPerGroup
+	if blocksCount%blocksPerGroup != 0 {
+		count++
+	}
+	return count
 }
 
-// readBlockGroups reads the block group descriptor table from block group 0 in
-// the underlying device.
-func readBlockGroups(dev io.ReaderAt, sb disklayout.SuperBlock) ([]disklayout.BlockGroup, error) {
-	bgCount := blockGroupsCount(sb)
-	bgdSize := uint64(sb.BgDescSize())
-	is64Bit := sb.IncompatibleFeatures().Is64Bit
-	bgds := make([]disklayout.BlockGroup, bgCount)
-
-	for i, off := uint64(0), uint64(sb.FirstDataBlock()+1)*sb.BlockSize(); i < bgCount; i, off = i+1, off+bgdSize {
-		if is64Bit {
-			bgds[i] = &disklayout.BlockGroup64Bit{}
-		} else {
-			bgds[i] = &disklayout.BlockGroup32Bit{}
-		}
-
-		if err := readFromDisk(dev, int64(off), bgds[i]); err != nil {
-			return nil, err
-		}
+// blockGroup returns the descriptor of a block group. It is read from the
+// descriptor table in block group 0 when it is needed, because the number of
+// block groups of a damaged filesystem can be far too high.
+func (f *FileSystem) blockGroup(num uint32) (disklayout.BlockGroup, error) {
+	if bg, ok := f.bgs.Load(num); ok {
+		return bg.(disklayout.BlockGroup), nil
 	}
-	return bgds, nil
+	if uint64(num) >= blockGroupsCount(f.sb) {
+		return nil, xerrors.Errorf("invalid block group: %d", num)
+	}
+
+	var bg disklayout.BlockGroup = &disklayout.BlockGroup32Bit{}
+	if f.sb.IncompatibleFeatures().Is64Bit {
+		bg = &disklayout.BlockGroup64Bit{}
+	}
+	size := uint64(f.sb.BgDescSize())
+	if size == 0 {
+		size = 64 // Only a damaged 64-bit filesystem has no size.
+	}
+	off := uint64(f.sb.FirstDataBlock()+1)*f.sb.BlockSize() + uint64(num)*size
+	if err := readFromDisk(f.dev, int64(off), bg); err != nil {
+		return nil, err
+	}
+	f.bgs.Store(num, bg)
+	return bg, nil
 }
 
 // zero fills b with zeros.
