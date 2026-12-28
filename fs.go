@@ -95,7 +95,8 @@ func (f *FileSystem) ReadDir(path string) ([]fs.DirEntry, error) {
 
 func (f *FileSystem) Open(name string) (fs.File, error) {
 	name = strings.TrimPrefix(name, "/")
-	if !fs.ValidPath(name) {
+	// A name on the disk can have any bytes, but fs.ValidPath accepts only UTF-8.
+	if !fs.ValidPath(strings.ToValidUTF8(name, "_")) {
 		return nil, fs.ErrInvalid
 	}
 
