@@ -78,8 +78,12 @@ func (in *InodeOld) GID() uint32 {
 
 // Size implements Inode.Size.
 func (in *InodeOld) Size() uint64 {
-	// In ext2/ext3, in.SizeHi did not exist, it was instead named in.DirACL.
-	return uint64(in.SizeLo)
+	// In ext2/ext3, in.SizeHi is the block of the access control list (DirACL),
+	// except for regular files.
+	if in.Mode().FileType() != linux.ModeRegular {
+		return uint64(in.SizeLo)
+	}
+	return (uint64(in.SizeHi) << 32) | uint64(in.SizeLo)
 }
 
 // InodeSize implements Inode.InodeSize.

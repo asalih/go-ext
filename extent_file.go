@@ -2,6 +2,7 @@ package ext
 
 import (
 	"io"
+	"math"
 	"sort"
 
 	"github.com/asalih/go-ext/disklayout"
@@ -70,9 +71,10 @@ func (f *extentFile) buildExtTree() error {
 
 	// If this node is internal, perform DFS.
 	if f.root.Header.Height > 0 {
+		visited := make(map[uint64]struct{})
 		for i := uint16(0); i < f.root.Header.NumEntries; i++ {
 			var err error
-			if f.root.Entries[i].Node, err = f.buildExtTreeFromDisk(f.root.Entries[i].Entry); err != nil {
+			if f.root.Entries[i].Node, err = f.buildExtTreeFromDisk(f.root.Entries[i].Entry, f.root.Header.Height-1, visited); err != nil {
 				return err
 			}
 		}
@@ -84,12 +86,26 @@ func (f *extentFile) buildExtTree() error {
 // buildExtTreeFromDisk reads the extent tree nodes from disk and recursively
 // builds the tree. Performs a simple DFS. It returns the ExtentNode pointed to
 // by the ExtentEntry.
-func (f *extentFile) buildExtTreeFromDisk(entry disklayout.ExtentEntry) (*disklayout.ExtentNode, error) {
+//
+// The node must have the given height, and its block must not be in visited. A
+// damaged tree could otherwise lead back to one of its own nodes without an end.
+// Such a node is replaced by one without a magic number, so that only reading the
+// file data under it fails, and not the listing of the folder.
+func (f *extentFile) buildExtTreeFromDisk(entry disklayout.ExtentEntry, height uint16, visited map[uint64]struct{}) (*disklayout.ExtentNode, error) {
+	blk := entry.PhysicalBlock()
+	if _, ok := visited[blk]; ok {
+		return &disklayout.ExtentNode{}, nil
+	}
+	visited[blk] = struct{}{}
+
 	var header disklayout.ExtentHeader
-	off := entry.PhysicalBlock() * f.regFile.inode.blkSize
+	off := blk * f.regFile.inode.blkSize
 	err := readFromDisk(f.regFile.inode.fsR.dev, int64(off), &header)
 	if err != nil {
 		return nil, err
+	}
+	if header.Height != height {
+		return &disklayout.ExtentNode{}, nil
 	}
 
 	entries := make([]disklayout.ExtentEntryPair, header.NumEntries)
@@ -114,7 +130,7 @@ func (f *extentFile) buildExtTreeFromDisk(entry disklayout.ExtentEntry) (*diskla
 	if header.Height > 0 {
 		for i := uint16(0); i < header.NumEntries; i++ {
 			var err error
-			entries[i].Node, err = f.buildExtTreeFromDisk(entries[i].Entry)
+			entries[i].Node, err = f.buildExtTreeFromDisk(entries[i].Entry, header.Height-1, visited)
 			if err != nil {
 				return nil, err
 			}
@@ -134,92 +150,95 @@ func (f *extentFile) ReadAt(dst []byte, off int64) (int, error) {
 		return 0, syserror.EINVAL
 	}
 
-	if uint64(off) >= f.regFile.inode.diskInode.Size() {
+	offset := uint64(off)
+	size := f.regFile.inode.diskInode.Size()
+	if offset >= size {
 		return 0, io.EOF
 	}
 
-	n, err := f.read(&f.root, uint64(off), dst)
-	if n < len(dst) && err == nil {
-		err = io.EOF
-	}
-	return n, err
-}
-
-// read is the recursive step of extentFile.ReadAt which traverses the extent
-// tree from the node passed and reads file data.
-func (f *extentFile) read(node *disklayout.ExtentNode, off uint64, dst []byte) (int, error) {
-	// Perform a binary search for the node covering bytes starting at r.fileOff.
-	// A highly fragmented filesystem can have upto 340 entries and so linear
-	// search should be avoided. Finds the first entry which does not cover the
-	// file block we want and subtracts 1 to get the desired index.
-	fileBlk := uint32(off / f.regFile.inode.blkSize)
-	n := len(node.Entries)
-	found := sort.Search(n, func(i int) bool {
-		return node.Entries[i].Entry.FileBlock() > fileBlk
-	}) - 1
-
-	// We should be in this recursive step only if the data we want exists under
-	// the current node.
-	if found < 0 {
-		return 0, io.EOF
+	toRead := len(dst)
+	if uint64(toRead) > size-offset {
+		toRead = int(size - offset)
 	}
 
 	read := 0
-	toRead := len(dst)
-	var curR int
-	var err error
-	for i := found; i < n && read < toRead; i++ {
-		if node.Header.Height == 0 {
-			curR, err = f.readFromExtent(node.Entries[i].Entry.(*disklayout.Extent), off, dst[read:])
-		} else {
-			curR, err = f.read(node.Entries[i].Node, off, dst[read:])
-		}
-
-		read += curR
-		off += uint64(curR)
+	for read < toRead {
+		n, err := f.read(offset+uint64(read), dst[read:toRead])
+		read += n
 		if err != nil {
 			return read, err
 		}
 	}
-
+	if read < len(dst) {
+		return read, io.EOF
+	}
 	return read, nil
 }
 
-// readFromExtent reads file data from the extent. It takes advantage of the
-// sequential nature of extents and reads file data from multiple blocks in one
-// call.
-//
-// A non-nil error indicates that this is a partial read and there is probably
-// more to read from this extent. The caller should propagate the error upward
-// and not move to the next extent in the tree.
-//
-// A subsequent call to extentReader.Read should continue reading from where we
-// left off as expected.
-func (f *extentFile) readFromExtent(ex *disklayout.Extent, off uint64, dst []byte) (int, error) {
-	curFileBlk := uint32(off / f.regFile.inode.blkSize)
-	exFirstFileBlk := ex.FileBlock()
-	exLastFileBlk := exFirstFileBlk + uint32(ex.Length) // This is exclusive.
-
-	// We should be in this recursive step only if the data we want exists under
-	// the current extent.
-	if curFileBlk < exFirstFileBlk || exLastFileBlk <= curFileBlk {
-		return 0, io.EOF
+// read reads file data from the extent or the hole at the given file offset. It
+// stops at the end of it, so the caller has to continue with the next one.
+func (f *extentFile) read(off uint64, dst []byte) (int, error) {
+	blkSize := f.regFile.inode.blkSize
+	fileBlk := off / blkSize
+	ex, endBlk, err := f.findExtent(fileBlk)
+	if err != nil {
+		return 0, err
 	}
 
-	curPhyBlk := uint64(curFileBlk-exFirstFileBlk) + ex.PhysicalBlock()
-	readStart := curPhyBlk*f.regFile.inode.blkSize + (off % f.regFile.inode.blkSize)
-
-	endPhyBlk := ex.PhysicalBlock() + uint64(ex.Length)
-	extentEnd := endPhyBlk * f.regFile.inode.blkSize // This is exclusive.
-
-	toRead := int(extentEnd - readStart)
-	if len(dst) < toRead {
-		toRead = len(dst)
+	// Compare blocks, the end of the last hole does not fit in a byte offset.
+	toRead := len(dst)
+	if (off+uint64(toRead)-1)/blkSize >= endBlk {
+		toRead = int(endBlk*blkSize - off)
 	}
 
-	n, _ := f.regFile.inode.fsR.dev.ReadAt(dst[:toRead], int64(readStart))
+	if ex == nil || ex.IsUnwritten() {
+		zero(dst[:toRead])
+		return toRead, nil
+	}
+
+	phyBlk := ex.PhysicalBlock() + fileBlk - uint64(ex.FileBlock())
+	n, _ := f.regFile.inode.fsR.dev.ReadAt(dst[:toRead], int64(phyBlk*blkSize+off%blkSize))
 	if n < toRead {
 		return n, syserror.EIO
 	}
 	return n, nil
+}
+
+// findExtent returns the extent which covers the given file block, and the
+// first file block after the extent. If the file block is in a hole, the extent
+// is nil and the returned file block is the first one after the hole.
+func (f *extentFile) findExtent(fileBlk uint64) (*disklayout.Extent, uint64, error) {
+	endBlk := uint64(math.MaxUint64)
+	node := &f.root
+	for {
+		// The entries of a damaged node are unknown, so do not report a hole.
+		if node.Header.Magic != disklayout.ExtentMagic {
+			return nil, 0, syserror.EIO
+		}
+
+		// Perform a binary search for the last entry which starts at or before the
+		// file block. A highly fragmented filesystem can have upto 340 entries and
+		// so linear search should be avoided.
+		next := sort.Search(len(node.Entries), func(i int) bool {
+			return uint64(node.Entries[i].Entry.FileBlock()) > fileBlk
+		})
+		if next < len(node.Entries) {
+			endBlk = uint64(node.Entries[next].Entry.FileBlock())
+		}
+		if next == 0 {
+			return nil, endBlk, nil
+		}
+
+		found := node.Entries[next-1]
+		if node.Header.Height > 0 {
+			node = found.Node
+			continue
+		}
+
+		ex := found.Entry.(*disklayout.Extent)
+		if exEnd := uint64(ex.FileBlock()) + uint64(ex.NumBlocks()); fileBlk < exEnd {
+			return ex, exEnd, nil
+		}
+		return nil, endBlk, nil
+	}
 }

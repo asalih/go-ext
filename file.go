@@ -67,38 +67,7 @@ func (f *file) Stat() (fs.FileInfo, error) {
 }
 
 func (f *file) Read(b []byte) (int, error) {
-	var rdr io.ReaderAt
-	if f.info.inode.isSymlink() {
-		sl, ok := f.info.inode.impl.(*symlink)
-		if !ok {
-			return 0, fs.ErrInvalid
-		}
-		rdr = sl
-
-	} else if f.info.inode.isRegular() {
-		rf, ok := f.info.inode.impl.(*regularFile)
-		if !ok {
-			return 0, fs.ErrInvalid
-		}
-		rdr = rf.impl
-	} else {
-		return 0, fs.ErrInvalid
-	}
-
-	sz := f.info.Size()
-	toRead := len(b)
-	if f.position+int64(toRead) > sz {
-		toRead = int(sz - f.position)
-	}
-
-	n, err := rdr.ReadAt(b[:toRead], f.position)
-	if err != nil {
-		return n, err
-	}
-	if toRead != len(b) {
-		err = io.EOF
-	}
-
+	n, err := f.ReadAt(b, f.position)
 	f.position += int64(n)
 	return n, err
 }
@@ -122,21 +91,7 @@ func (f *file) ReadAt(p []byte, off int64) (n int, err error) {
 		return 0, fs.ErrInvalid
 	}
 
-	sz := f.info.Size()
-	toRead := len(p)
-	if f.position+int64(toRead) > sz {
-		toRead = int(sz - off)
-	}
-
-	n, err = rdr.ReadAt(p[:toRead], off)
-	if err != nil {
-		return n, err
-	}
-	if toRead != len(p) {
-		err = io.EOF
-	}
-
-	return n, err
+	return rdr.ReadAt(p, off)
 }
 
 func (f *file) Close() error {

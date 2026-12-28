@@ -77,3 +77,10 @@ func readBlockGroups(dev io.ReaderAt, sb disklayout.SuperBlock) ([]disklayout.Bl
 	}
 	return bgds, nil
 }
+
+// zero fills b with zeros.
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}

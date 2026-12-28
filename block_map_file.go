@@ -93,9 +93,13 @@ func (f *blockMapFile) ReadAt(dst []byte, off int64) (int, error) {
 	// indirBlkEnd <= file offset < doubIndirBlkEnd.
 	doubIndirBlkEnd := indirBlkEnd + f.coverage[2]
 
+	// tripIndirBlkEnd is the file offset until which the triple indirect block
+	// covers file data. The block map can not address data after it.
+	tripIndirBlkEnd := doubIndirBlkEnd + f.coverage[3]
+
 	read := 0
 	toRead := len(dst)
-	if uint64(toRead)+offset > size {
+	if uint64(toRead) > size-offset {
 		toRead = int(size - offset)
 	}
 	for read < toRead {
@@ -106,29 +110,30 @@ func (f *blockMapFile) ReadAt(dst []byte, off int64) (int, error) {
 		switch {
 		case offset < dirBlksEnd:
 			// Direct block.
-			curR, err = f.read(uint32(f.directBlks[offset/f.regFile.inode.blkSize]), offset%f.regFile.inode.blkSize, 0, dst[read:])
+			curR, err = f.read(uint32(f.directBlks[offset/f.regFile.inode.blkSize]), offset%f.regFile.inode.blkSize, 0, dst[read:toRead])
 		case offset < indirBlkEnd:
 			// Indirect block.
-			curR, err = f.read(uint32(f.indirectBlk), offset-dirBlksEnd, 1, dst[read:])
+			curR, err = f.read(uint32(f.indirectBlk), offset-dirBlksEnd, 1, dst[read:toRead])
 		case offset < doubIndirBlkEnd:
 			// Doubly indirect block.
-			curR, err = f.read(uint32(f.doubleIndirectBlk), offset-indirBlkEnd, 2, dst[read:])
-		default:
+			curR, err = f.read(uint32(f.doubleIndirectBlk), offset-indirBlkEnd, 2, dst[read:toRead])
+		case offset < tripIndirBlkEnd:
 			// Triply indirect block.
-			curR, err = f.read(uint32(f.tripleIndirectBlk), offset-doubIndirBlkEnd, 3, dst[read:])
+			curR, err = f.read(uint32(f.tripleIndirectBlk), offset-doubIndirBlkEnd, 3, dst[read:toRead])
+		default:
+			err = syserror.EIO
 		}
 
 		read += curR
 		offset += uint64(curR)
 		if err != nil {
-			return min(read, toRead), err
+			return read, err
 		}
 	}
-	n := min(read, toRead)
-	if n < len(dst) {
-		return n, io.EOF
+	if read < len(dst) {
+		return read, io.EOF
 	}
-	return n, nil
+	return read, nil
 }
 
 // read is the recursive step of the ReadAt function. It relies on knowing the
@@ -136,7 +141,18 @@ func (f *blockMapFile) ReadAt(dst []byte, off int64) (int, error) {
 // tree. A height of 0 shows that the current node is actually holding file
 // data. relFileOff tells the offset from which we need to start to reading
 // under the current node. It is completely relative to the current node.
+//
+// A curPhyBlk of 0 marks a hole: all the file data under the node is zeros.
 func (f *blockMapFile) read(curPhyBlk uint32, relFileOff uint64, height uint, dst []byte) (int, error) {
+	if curPhyBlk == 0 {
+		toRead := len(dst)
+		if left := f.coverage[height] - relFileOff; uint64(toRead) > left {
+			toRead = int(left)
+		}
+		zero(dst[:toRead])
+		return toRead, nil
+	}
+
 	curPhyBlkOff := int64(curPhyBlk) * int64(f.regFile.inode.blkSize)
 	if height == 0 {
 		toRead := int(f.regFile.inode.blkSize - relFileOff)
@@ -154,15 +170,10 @@ func (f *blockMapFile) read(curPhyBlk uint32, relFileOff uint64, height uint, ds
 	childCov := f.coverage[height-1]
 	startIdx := relFileOff / childCov
 	endIdx := f.regFile.inode.blkSize / 4 // This is exclusive.
-	wantEndIdx := (relFileOff + uint64(len(dst))) / childCov
-	wantEndIdx++ // Make this exclusive.
-	if wantEndIdx < endIdx {
-		endIdx = wantEndIdx
-	}
 
 	read := 0
 	curChildOff := relFileOff % childCov
-	for i := startIdx; i < endIdx; i++ {
+	for i := startIdx; i < endIdx && read < len(dst); i++ {
 		var childPhyBlk common.Uint32
 		err := readFromDisk(f.regFile.inode.fsR.dev, curPhyBlkOff+int64(i*4), &childPhyBlk)
 		if err != nil {
@@ -187,11 +198,4 @@ func (f *blockMapFile) read(curPhyBlk uint32, relFileOff uint64, height uint, ds
 // Formula: blkSize * ((blkSize / 4)^height)
 func getCoverage(blkSize uint64, height uint) uint64 {
 	return blkSize * uint64(math.Pow(float64(blkSize/4), float64(height)))
-}
-
-func min(x, y int) int {
-	if x < y {
-		return x
-	}
-	return y
 }
